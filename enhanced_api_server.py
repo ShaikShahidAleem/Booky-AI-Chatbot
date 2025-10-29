@@ -76,9 +76,21 @@ class BookSearchResponse(BaseModel):
 def load_dataset():
     """Load the book dataset from CSV file."""
     try:
-        df = pd.read_csv('Booky/data/data.csv')
-        logger.info(f"Loaded dataset with {len(df)} books")
-        return df
+        # Try multiple possible paths
+        possible_paths = [
+            'Booky/data/data.csv',
+            'data/data.csv',
+            'data.csv'
+        ]
+        
+        for path in possible_paths:
+            if os.path.exists(path):
+                df = pd.read_csv(path)
+                logger.info(f"Loaded dataset with {len(df)} books from {path}")
+                return df
+        
+        logger.warning("No dataset file found. The system will rely on Google Books API only.")
+        return pd.DataFrame()
     except Exception as e:
         logger.error(f"Error loading dataset: {e}")
         return pd.DataFrame()
@@ -292,50 +304,45 @@ async def chat_endpoint(message: ChatMessage):
             "message": message.message
         }
 
-        response = requests.post(rasa_url, json=rasa_payload, timeout=30)
+        response = requests.post(rasa_url, json=rasa_payload, timeout=5)
         response.raise_for_status()
 
         rasa_response = response.json()
+        logger.info(f"Rasa response: {rasa_response}")
 
-        # Extract the bot response
-        bot_messages = [msg for msg in rasa_response if msg.get("recipient_id") == rasa_payload["sender"]]
-        bot_text = "\n".join(msg.get("text", "") for msg in bot_messages) if bot_messages else "Sorry, I couldn't process your request."
+        # Extract the bot response - Rasa returns a list of messages
+        if rasa_response and isinstance(rasa_response, list):
+            bot_text = "\n".join(msg.get("text", "") for msg in rasa_response if msg.get("text"))
+            
+            # If Rasa returned a meaningful response, use it
+            if bot_text and bot_text.strip():
+                return ChatResponse(
+                    response=bot_text,
+                    session_id=message.session_id or rasa_payload["sender"],
+                    timestamp=datetime.now(),
+                    intent=None,
+                    source="rasa"
+                )
+        
+        # If Rasa didn't return a useful response, fall through to local processing
+        logger.info("Rasa returned empty response, falling back to local processing")
+        raise requests.exceptions.RequestException("Empty Rasa response")
 
-        return ChatResponse(
-            response=bot_text,
-            session_id=message.session_id or rasa_payload["sender"],
-            timestamp=datetime.now(),
-            intent=None,  # Rasa doesn't return intent in webhook response
-            source="rasa"
-        )
-
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error communicating with Rasa server: {e}")
-        # Fallback to local processing if Rasa is not available
+    except (requests.exceptions.RequestException, Exception) as e:
+        logger.info(f"Using local processing instead of Rasa: {e}")
+        # Fallback to local processing if Rasa is not available or returns empty response
         session_id = message.session_id or f"session_{datetime.now().timestamp()}"
         intent = detect_intent(message.message)
-        # resolve source preference
-        source_pref = (message.source_preference or "ask").lower()
-        if source_pref not in {"dataset", "google", "both", "ask"}:
-            source_pref = "ask"
+        # resolve source preference - default to "both" for better results
+        source_pref = (message.source_preference or "both").lower()
+        if source_pref not in {"dataset", "google", "both"}:
+            source_pref = "both"
 
         # Process the message based on intent
         if intent == "search_book":
             # Determine sources
             use_dataset = source_pref in {"dataset", "both"}
             use_google = source_pref in {"google", "both"}
-            if source_pref == "ask":
-                prompt = (
-                    "I can search the local dataset or the Internet (Google Books).\n\n"
-                    "Please reply with one of: 'dataset', 'internet', or 'both'."
-                )
-                return ChatResponse(
-                    response=prompt,
-                    session_id=session_id,
-                    timestamp=datetime.now(),
-                    intent=intent,
-                    source="prompt"
-                )
 
             dataset_results = search_dataset(message.message, 5) if use_dataset else []
             google_results = await search_google_books(message.message, 5) if use_google else []
